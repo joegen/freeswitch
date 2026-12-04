@@ -961,12 +961,7 @@ static switch_status_t ice_out(switch_rtp_t *rtp_session, switch_rtp_ice_t *ice,
 	//}
 
 	if ((ice->type & ICE_VANILLA)) {
-		char sw[128] = "";
-
 		switch_stun_packet_attribute_add_priority(packet, ice->ice_params->cands[ice->ice_params->chosen[ice->proto]][ice->proto].priority);
-
-		switch_snprintf(sw, sizeof(sw), "FreeSWITCH (%s)", switch_version_revision_human());
-		switch_stun_packet_attribute_add_software(packet, sw, (uint16_t)strlen(sw));
 
 		if ((ice->type & ICE_CONTROLLED)) {
 			switch_stun_packet_attribute_add_controlled(packet);
@@ -2519,14 +2514,6 @@ static int check_rtcp_and_ice(switch_rtp_t *rtp_session)
 		unit = (switch_rtcp_sdes_unit_t *) p;
 		unit->type = _RTCP_SDES_CNAME;
 		snprintf((char *)unit->value, 80, "%x", rtp_session->ssrc);
-		unit->length = strlen((char *)unit->value);
-		sdes_bytes += sizeof(switch_rtcp_sdes_unit_t) + unit->length;
-
-
-		p += sizeof(switch_rtcp_sdes_unit_t) + unit->length;
-		unit = (switch_rtcp_sdes_unit_t *) p;
-		unit->type = _RTCP_SDES_NOTE;
-		snprintf((char *)unit->value, 80, "FreeSWITCH.org -- Come to ClueCon.com");
 		unit->length = strlen((char *)unit->value);
 		sdes_bytes += sizeof(switch_rtcp_sdes_unit_t) + unit->length;
 

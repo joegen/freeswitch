@@ -592,7 +592,13 @@ static cJSON *jrpc_new_req(const char *method, const char *call_id, cJSON **para
 		params = cJSON_CreateObject();
 	}
 
-	cJSON_AddItemToObject(msg, "method", cJSON_CreateString(method));
+	if (verto_globals.method_prefix && !strncmp(method, "verto.", 6)) {
+		char *wire_method = switch_mprintf("%s.%s", verto_globals.method_prefix, method + 6);
+		cJSON_AddItemToObject(msg, "method", cJSON_CreateString(wire_method ? wire_method : method));
+		switch_safe_free(wire_method);
+	} else {
+		cJSON_AddItemToObject(msg, "method", cJSON_CreateString(method));
+	}
 	cJSON_AddItemToObject(msg, "params", params);
 
 	if (call_id) {
@@ -1405,6 +1411,10 @@ static void add_variables(verto_pvt_t *tech_pvt, cJSON *params)
 	jvariables = cJSON_CreateObject();
 	switch_channel_get_variables_prefix(tech_pvt->channel, "verto_svar_", &variables);
 	for (hi = variables->headers; hi; hi = hi->next) {
+		/* Send only the prefixed channel variables, not the core event headers. */
+		if (strncmp(hi->name, "verto_svar_", 11)) {
+			continue;
+		}
 		cJSON_AddItemToObject(jvariables, hi->name, cJSON_CreateString(hi->value));
 	}
 	cJSON_AddItemToObject(params, "variables", jvariables);
@@ -1551,6 +1561,7 @@ static cJSON *process_jrpc(jsock_t *jsock, cJSON *json)
 {
 	cJSON *reply = NULL, *echo = NULL, *id = NULL, *params = NULL, *response = NULL, *result;
 	const char *method = NULL, *version = NULL, *sessid = NULL;
+	char mapped_method[128] = "";
 	jrpc_func_t func = NULL;
 
 	switch_assert(json);
@@ -1599,6 +1610,15 @@ static cJSON *process_jrpc(jsock_t *jsock, cJSON *json)
 			goto end;
 		}
 		switch_set_flag(jsock, JPFLAG_INIT);
+	}
+
+	if (method && verto_globals.method_prefix) {
+		size_t plen = strlen(verto_globals.method_prefix);
+
+		if (!strncmp(method, verto_globals.method_prefix, plen) && method[plen] == '.') {
+			switch_snprintf(mapped_method, sizeof(mapped_method), "verto.%s", method + plen + 1);
+			method = mapped_method;
+		}
 	}
 
 	if (!method || !(func = jrpc_get_func(jsock, method))) {
@@ -2739,7 +2759,9 @@ static switch_status_t verto_set_media_options(verto_pvt_t *tech_pvt, verto_prof
 
 	//tech_pvt->mparams->rtcp_audio_interval_msec = profile->rtpp_audio_interval_msec;
 	//tech_pvt->mparams->rtcp_video_interval_msec = profile->rtpp_video_interval_msec;
-	//tech_pvt->mparams->sdp_username = profile->sdp_username;
+	if (profile->sdp_username) {
+		tech_pvt->mparams->sdp_username = switch_core_session_strdup(tech_pvt->session, profile->sdp_username);
+	}
 	//tech_pvt->mparams->cng_pt = tech_pvt->cng_pt;
 	//tech_pvt->mparams->rtc_timeout_sec = profile->rtp_timeout_sec;
 	//tech_pvt->mparams->rtc_hold_timeout_sec = profile->rtp_hold_timeout_sec;
@@ -5386,6 +5408,8 @@ static switch_status_t parse_config(const char *cf)
 					profile->inbound_codec_string = switch_core_strdup(profile->pool, val);
 				} else if (!strcasecmp(var, "outbound-codec-string") && !zstr(val)) {
 					profile->outbound_codec_string = switch_core_strdup(profile->pool, val);
+				} else if (!strcasecmp(var, "sdp-username") && !zstr(val)) {
+					profile->sdp_username = switch_core_strdup(profile->pool, val);
 				} else if (!strcasecmp(var, "auto-jitterbuffer-msec") && !zstr(val)) {
 					profile->jb_msec = switch_core_strdup(profile->pool, val);
 				} else if (!strcasecmp(var, "blind-reg") && !zstr(val)) {
@@ -5607,6 +5631,14 @@ static switch_status_t parse_config(const char *cf)
 				int tmp = atoi(val);
 				if (tmp > 0) {
 					verto_globals.detach_timeout = tmp;
+				}
+			} else if (!strcasecmp(var, "jsonrpc-method-prefix") && !zstr(val)) {
+				size_t len = strlen(val);
+
+				if (len <= 32 && strspn(val, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == len) {
+					verto_globals.method_prefix = switch_core_strdup(verto_globals.pool, val);
+				} else {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Invalid jsonrpc-method-prefix [%s] (1-32 of A-Z a-z 0-9 _ -), ignored\n", val);
 				}
 			} else if (!strcasecmp(var, "kslog")) {
 				if (val) {

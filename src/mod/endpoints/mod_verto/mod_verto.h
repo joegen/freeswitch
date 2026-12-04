@@ -282,6 +282,7 @@ struct verto_profile_s {
 
 	char *inbound_codec_string;
 	char *outbound_codec_string;
+	char *sdp_username;
 
 	char *jb_msec;
 
@@ -338,6 +339,8 @@ struct globals_s {
 	switch_event_channel_id_t event_channel_id;
 
 	switch_log_level_t debug_level;
+
+	char *method_prefix;
 
 };
 
