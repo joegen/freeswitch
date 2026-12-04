@@ -282,6 +282,7 @@ struct verto_profile_s {
 
 	char *inbound_codec_string;
 	char *outbound_codec_string;
+	char *sdp_username;
 
 	char *jb_msec;
 

@@ -2739,7 +2739,9 @@ static switch_status_t verto_set_media_options(verto_pvt_t *tech_pvt, verto_prof
 
 	//tech_pvt->mparams->rtcp_audio_interval_msec = profile->rtpp_audio_interval_msec;
 	//tech_pvt->mparams->rtcp_video_interval_msec = profile->rtpp_video_interval_msec;
-	//tech_pvt->mparams->sdp_username = profile->sdp_username;
+	if (profile->sdp_username) {
+		tech_pvt->mparams->sdp_username = switch_core_session_strdup(tech_pvt->session, profile->sdp_username);
+	}
 	//tech_pvt->mparams->cng_pt = tech_pvt->cng_pt;
 	//tech_pvt->mparams->rtc_timeout_sec = profile->rtp_timeout_sec;
 	//tech_pvt->mparams->rtc_hold_timeout_sec = profile->rtp_hold_timeout_sec;
@@ -5386,6 +5388,8 @@ static switch_status_t parse_config(const char *cf)
 					profile->inbound_codec_string = switch_core_strdup(profile->pool, val);
 				} else if (!strcasecmp(var, "outbound-codec-string") && !zstr(val)) {
 					profile->outbound_codec_string = switch_core_strdup(profile->pool, val);
+				} else if (!strcasecmp(var, "sdp-username") && !zstr(val)) {
+					profile->sdp_username = switch_core_strdup(profile->pool, val);
 				} else if (!strcasecmp(var, "auto-jitterbuffer-msec") && !zstr(val)) {
 					profile->jb_msec = switch_core_strdup(profile->pool, val);
 				} else if (!strcasecmp(var, "blind-reg") && !zstr(val)) {
