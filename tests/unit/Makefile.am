@@ -5,6 +5,7 @@ noinst_PROGRAMS = switch_event switch_hash switch_ivr_originate switch_utils swi
 noinst_PROGRAMS += switch_core_video switch_core_db switch_vad switch_packetizer switch_core_session test_sofia switch_ivr_async switch_core_asr switch_log
 
 noinst_PROGRAMS+= switch_hold switch_sip
+noinst_PROGRAMS += switch_core_media
 
 if HAVE_PCAP
 noinst_PROGRAMS += switch_rtp_pcap
