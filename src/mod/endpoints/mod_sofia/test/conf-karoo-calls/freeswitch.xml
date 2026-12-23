@@ -1,0 +1,58 @@
+<?xml version="1.0"?>
+<document type="freeswitch/xml">
+  <section name="configuration" description="Various Configuration">
+    <configuration name="modules.conf" description="Modules">
+      <modules>
+        <load module="mod_console"/>
+        <load module="mod_dptools"/>
+        <load module="mod_dialplan_xml"/>
+        <load module="mod_tone_stream"/>
+      </modules>
+    </configuration>
+
+    <configuration name="console.conf" description="Console Logger">
+      <mappings>
+        <map name="all" value="console,debug,info,notice,warning,err,crit,alert"/>
+      </mappings>
+      <settings>
+        <param name="colorize" value="false"/>
+        <param name="loglevel" value="debug"/>
+      </settings>
+    </configuration>
+
+    <configuration name="sofia.conf" description="SofiaSIP">
+      <profiles>
+        <profile name="internal">
+          <settings>
+            <param name="sip-port" value="53063"/>
+            <param name="sip-ip" value="127.0.0.1"/>
+            <param name="rtp-ip" value="127.0.0.1"/>
+            <param name="context" value="default"/>
+            <param name="dialplan" value="XML"/>
+            <param name="inbound-codec-prefs" value="PCMU"/>
+            <param name="outbound-codec-prefs" value="PCMU"/>
+            <param name="rtp-timer-name" value="soft"/>
+            <param name="manage-presence" value="false"/>
+            <param name="auth-calls" value="false"/>
+            <param name="tls" value="false"/>
+            <!-- As in the profile of Karoo -->
+            <param name="inbound-bypass-media" value="true"/>
+            <!-- Our fork ignores this setting and always answers OPTIONS with 503 at the session limit -->
+            <param name="sip-options-respond-503-on-busy" value="false"/>
+          </settings>
+        </profile>
+      </profiles>
+    </configuration>
+  </section>
+
+  <section name="dialplan" description="Regex/XML Dialplan">
+    <context name="default">
+      <extension name="tone">
+        <condition field="destination_number" expression="^tone$">
+          <action application="answer"/>
+          <action application="playback" data="tone_stream://%(30000,0,1000)"/>
+        </condition>
+      </extension>
+    </context>
+  </section>
+</document>
