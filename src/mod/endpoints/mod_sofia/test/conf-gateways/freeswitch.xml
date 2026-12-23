@@ -1,0 +1,60 @@
+<?xml version="1.0"?>
+<document type="freeswitch/xml">
+  <section name="configuration" description="Various Configuration">
+    <configuration name="modules.conf" description="Modules">
+      <modules>
+        <load module="mod_console"/>
+      </modules>
+    </configuration>
+
+    <configuration name="console.conf" description="Console Logger">
+      <mappings>
+        <map name="all" value="console,debug,info,notice,warning,err,crit,alert"/>
+      </mappings>
+      <settings>
+        <param name="colorize" value="false"/>
+        <param name="loglevel" value="debug"/>
+      </settings>
+    </configuration>
+
+    <configuration name="sofia.conf" description="SofiaSIP">
+      <profiles>
+        <profile name="internal">
+          <gateways>
+            <gateway name="readd">
+              <param name="username" value="readd"/>
+              <param name="password" value="not-used"/>
+              <param name="proxy" value="127.0.0.1:53069"/>
+              <param name="register" value="true"/>
+              <param name="retry-seconds" value="30"/>
+            </gateway>
+            <gateway name="glob-one">
+              <param name="username" value="glob-one"/>
+              <param name="password" value="not-used"/>
+              <param name="proxy" value="127.0.0.1:53069"/>
+              <param name="register" value="true"/>
+              <param name="retry-seconds" value="30"/>
+            </gateway>
+            <gateway name="other">
+              <param name="username" value="other"/>
+              <param name="password" value="not-used"/>
+              <param name="proxy" value="127.0.0.1:53069"/>
+              <param name="register" value="true"/>
+              <param name="retry-seconds" value="30"/>
+            </gateway>
+          </gateways>
+
+          <settings>
+            <param name="sip-port" value="53062"/>
+            <param name="sip-ip" value="127.0.0.1"/>
+            <param name="rtp-ip" value="127.0.0.1"/>
+            <param name="context" value="default"/>
+            <param name="dialplan" value="XML"/>
+            <param name="manage-presence" value="false"/>
+            <param name="tls" value="false"/>
+          </settings>
+        </profile>
+      </profiles>
+    </configuration>
+  </section>
+</document>

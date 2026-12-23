@@ -43,7 +43,6 @@ void karoo_del_gateway_glob(sofia_profile_t *profile, const char *glob)
 		if (karoo_glob_match(glob, gp->name)) {
 			sofia_glue_del_gateway(gp);
 		}
-		sofia_glue_del_gateway(gp);
 	}
 	switch_mutex_unlock(mod_sofia_globals.hash_mutex);
 }
