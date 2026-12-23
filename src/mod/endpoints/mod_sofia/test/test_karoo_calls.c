@@ -3,6 +3,7 @@
  *  - a secure call that FreeSWITCH answers itself has audio
  *  - the login answers to 407 for the INVITE and for the BYE, with user and password in channel variables
  *  - OPTIONS gets 503 when the session limit is reached
+ *  - a call that Karoo holds and resumes offers audio in both directions again
  */
 
 #include <switch.h>
@@ -102,7 +103,7 @@ static void copy_param(const char *header, const char *name, char *out, size_t s
 	}
 }
 
-static void send_response(peer_t *peer, const char *msg, struct sockaddr_in *to, const char *status, const char *extra, const char *body)
+static void send_response(int sock, const char *msg, struct sockaddr_in *to, const char *status, const char *extra, const char *body)
 {
 	char via[1024], from[512], to_header[512], call_id[256], cseq[128], out[4096];
 
@@ -119,7 +120,7 @@ static void send_response(peer_t *peer, const char *msg, struct sockaddr_in *to,
 
 	switch_snprintf(out, sizeof(out), "SIP/2.0 %s\r\n%s%s%s%s%s%sContent-Length: %d\r\n\r\n%s",
 					status, via, from, to_header, call_id, cseq, extra, (int) strlen(body), body);
-	sendto(peer->sock, out, strlen(out), 0, (struct sockaddr *) to, sizeof(*to));
+	sendto(sock, out, strlen(out), 0, (struct sockaddr *) to, sizeof(*to));
 }
 
 static void read_login(const char *msg, const char *method, login_t *login)
@@ -165,13 +166,47 @@ static void *SWITCH_THREAD_FUNC peer_run(switch_thread_t *thread, void *obj)
 
 		if (!strstr(login, extra)) {
 			switch_snprintf(extra, sizeof(extra), "Proxy-Authenticate: Digest realm=\"" AUTH_REALM "\", nonce=\"nonce-%d\", algorithm=MD5, qop=\"auth,auth-int\"\r\n", i + 1);
-			send_response(peer, msg, &from, "407 Proxy Authentication Required", extra, "");
+			send_response(peer->sock, msg, &from, "407 Proxy Authentication Required", extra, "");
 			continue;
 		}
 
 		read_login(msg, method, &peer->login[i]);
 		peer->logins++;
-		send_response(peer, msg, &from, "200 OK", i ? "" : "Contact: <sip:peer@" PEER_ADDR ">\r\nContent-Type: application/sdp\r\n", i ? "" : sdp);
+		send_response(peer->sock, msg, &from, "200 OK", i ? "" : "Contact: <sip:peer@" PEER_ADDR ">\r\nContent-Type: application/sdp\r\n", i ? "" : sdp);
+	}
+
+	return NULL;
+}
+
+typedef struct {
+	int sock;
+	int offers;
+	char offer[3][2048];
+} hold_peer_t;
+
+/* The other side of a call that is held and resumed. It answers the hold with recvonly for the whole session. */
+static void *SWITCH_THREAD_FUNC hold_peer_run(switch_thread_t *thread, void *obj)
+{
+	hold_peer_t *peer = (hold_peer_t *) obj;
+	char msg[8192], last_cseq[128] = "", cseq[128], sdp[512];
+	struct sockaddr_in from = { 0 };
+
+	while (receive_message(peer->sock, msg, sizeof(msg), &from)) {
+		const char *body = strstr(msg, "\r\n\r\n");
+
+		if (!strncmp(msg, "BYE ", 4)) {
+			send_response(peer->sock, msg, &from, "200 OK", "", "");
+			break;
+		}
+
+		copy_header(msg, "CSeq:", cseq, sizeof(cseq));
+		if (strncmp(msg, "INVITE ", 7) || !strcmp(cseq, last_cseq) || peer->offers == 3) continue;
+		switch_copy_string(last_cseq, cseq, sizeof(last_cseq));
+
+		switch_copy_string(peer->offer[peer->offers++], switch_str_nil(body), sizeof(peer->offer[0]));
+		switch_snprintf(sdp, sizeof(sdp), "v=0\r\no=peer 1 %d IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n%sm=audio 53070 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n",
+						peer->offers, peer->offers == 2 ? "a=recvonly\r\n" : "");
+		send_response(peer->sock, msg, &from, "200 OK", "Contact: <sip:peer@" PEER_ADDR ">\r\nContent-Type: application/sdp\r\n", sdp);
 	}
 
 	return NULL;
@@ -379,6 +414,44 @@ FST_MODULE_BEGIN(mod_sofia, karoo_calls)
 		send_options(answer, sizeof(answer));
 		fst_check_string_starts_with(answer, "SIP/2.0 200 ");
 		hang_up(session);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(hold_and_resume)
+	{
+		hold_peer_t peer = { 0 };
+		switch_thread_t *thread = NULL;
+		switch_threadattr_t *attr = NULL;
+		switch_status_t status;
+		switch_core_session_t *session;
+
+		peer.sock = udp_socket(PEER_PORT, 12);
+		fst_requires(peer.sock >= 0);
+		switch_threadattr_create(&attr, fst_pool);
+		switch_threadattr_stacksize_set(attr, SWITCH_THREAD_STACKSIZE);
+		fst_requires(switch_thread_create(&thread, attr, hold_peer_run, &peer, fst_pool) == SWITCH_STATUS_SUCCESS);
+
+		session = call("sofia/internal/peer@" PEER_ADDR);
+		fst_xcheck(session != NULL, "The call must be answered");
+		if (session) {
+			/* The same steps as the Karoo command uuid_toggle_hold */
+			switch_channel_set_variable(switch_core_session_get_channel(session), "session_locally_held", "true");
+			fst_check(switch_ivr_hold(session, NULL, SWITCH_FALSE) == SWITCH_STATUS_SUCCESS);
+			switch_yield(1000000);
+			fst_check(switch_ivr_unhold(session) == SWITCH_STATUS_SUCCESS);
+			switch_yield(1000000);
+			hang_up(session);
+		}
+		switch_thread_join(&status, thread);
+		close(peer.sock);
+
+		fst_check_int_equals(peer.offers, 3);
+		fst_check_string_has(peer.offer[1], "a=sendonly");
+		fst_check_string_has(peer.offer[2], "m=audio ");
+		fst_check_string_does_not_have(peer.offer[2], "m=audio 0 ");
+		fst_check_string_does_not_have(peer.offer[2], "a=sendonly");
+		fst_check_string_does_not_have(peer.offer[2], "a=recvonly");
+		fst_check_string_does_not_have(peer.offer[2], "a=inactive");
 	}
 	FST_TEST_END()
 }
