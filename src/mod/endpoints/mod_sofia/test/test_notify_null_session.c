@@ -49,29 +49,20 @@ FST_TEST_BEGIN(notify_refer_null_session_no_crash)
 
 	fst_requires_module("mod_sofia");
 
-	/* Run SIPp synchronously (no -bg): exit 0 iff it received the expected 200. */
+	/* Not switch_system(): on Linux it does not return the exit code of the command. */
 	cmd = switch_mprintf("sipp %s:5080 -nr -p 5066 -m 1 -s notifytest "
 						  "-recv_timeout 8000 -timeout 12s "
-						  "-sf sipp-scenarios/uac_notify_refer.xml",
-						  local_ip_v4);
+						  "-sf %s/sipp-scenarios/uac_notify_refer.xml",
+						  local_ip_v4, SWITCH_TEST_BASE_DIR_FOR_CONF);
 	printf("Running: %s\n", cmd);
-	sipp_ret = switch_system(cmd, SWITCH_TRUE);
+	sipp_ret = system(cmd);
 	switch_safe_free(cmd);
 
-	if (sipp_ret < 0 || sipp_ret == 127) {
-		fst_check(!"sipp not found / failed to launch");
-	} else {
-		/*
-		 * Reaching here at all means mod_sofia did NOT crash on the NULL-session
-		 * NOTIFY -- on an unfixed build the in-process core would have SIGSEGV'd
-		 * before SIPp's transaction completed, taking this binary down with it.
-		 * The core being still alive is the primary regression assertion.
-		 */
-		fst_requires_module("mod_sofia");
+	/* Reaching this line means that the core did not crash. */
+	fst_requires_module("mod_sofia");
 
-		/* And the wire response must be the single 200 OK the scenario expects. */
-		fst_check(sipp_ret == 0);
-	}
+	/* SIPp exits with 0 only when it received the 200 OK. */
+	fst_xcheck(sipp_ret == 0, "SIPp must send the NOTIFY and receive 200 OK");
 }
 FST_TEST_END()
 
