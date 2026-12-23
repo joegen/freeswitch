@@ -399,6 +399,7 @@ switch_status_t sofia_presence_chat_send(switch_event_t *message_event)
 	switch_safe_free(route_uri);
 	switch_safe_free(ffrom);
 	switch_safe_free(dup);
+	switch_safe_free(extra_headers);
 
 	if (profile) {
 		switch_thread_rwlock_unlock(profile->rwlock);
@@ -1620,7 +1621,6 @@ void *SWITCH_THREAD_FUNC sofia_presence_event_thread_run(switch_thread_t *thread
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_CONSOLE, "Event Thread Started\n");
 
 	while (mod_sofia_globals.running == 1) {
-		int count = 0;
 
 		if (switch_queue_pop(mod_sofia_globals.presence_queue, &pop) == SWITCH_STATUS_SUCCESS) {
 			switch_event_t *event = (switch_event_t *) pop;
@@ -1655,7 +1655,6 @@ void *SWITCH_THREAD_FUNC sofia_presence_event_thread_run(switch_thread_t *thread
 			}
 
 			switch_event_destroy(&event);
-			count++;
 		}
 	}
 
@@ -1897,7 +1896,7 @@ static int sofia_presence_resub_callback(void *pArg, int argc, char **argv, char
 	return 0;
 }
 
-char *get_display_name_from_contact(const char *in, char* dst)
+char *get_display_name_from_contact(const char *in, char* dst, size_t dst_size)
 {
 	// name-addr      =  [ display-name ] LAQUOT addr-spec RAQUOT
 	// display-name   =  *(token LWS)/ quoted-string
@@ -1905,8 +1904,13 @@ char *get_display_name_from_contact(const char *in, char* dst)
 	char *p;
 	char *buf;
 
-	strcpy(dst, "");
-	if (strchr(in, '<') && strchr(in, '>')) {
+	if (!dst || !dst_size) {
+		return dst;
+	}
+
+	*dst = '\0';
+
+	if (!zstr(in) && strchr(in, '<') && strchr(in, '>')) {
 		buf = strdup(in);
 		switch_assert(buf);
 		p = strchr(buf, '<');
@@ -1919,11 +1923,11 @@ char *get_display_name_from_contact(const char *in, char* dst)
 						char *q = strdup(p + 1);
 						switch_assert(q);
 						end_of(q) = '\0';
-						strcpy(dst, q);
+						switch_copy_string(dst, q, dst_size);
 						switch_safe_free(q);
 					}
 				} else {
-					strcpy(dst, p);
+					switch_copy_string(dst, p, dst_size);
 				}
 				switch_safe_free(p);
 			}
@@ -2013,7 +2017,7 @@ static int sofia_dialog_probe_callback(void *pArg, int argc, char **argv, char *
 			buf_to_free = switch_mprintf("sip:queue+%s", to_user);
 		}
 		remote_uri = buf_to_free;
-		strcpy(remote_display_buf, "queue");
+		snprintf(remote_display_buf, sizeof(remote_display_buf), "%s", "queue");
 		remote_user = to_user;
 		remote_host = local_host;
 	}
@@ -2027,7 +2031,7 @@ static int sofia_dialog_probe_callback(void *pArg, int argc, char **argv, char *
 			buf_to_free = switch_mprintf("sip:park+%s", to_user);
 		}
 		remote_uri = buf_to_free;
-		strcpy(remote_display_buf, "park");
+		snprintf(remote_display_buf, sizeof(remote_display_buf), "%s", "park");
 		remote_user = to_user;
 		remote_host = local_host;
 	}
@@ -2041,7 +2045,7 @@ static int sofia_dialog_probe_callback(void *pArg, int argc, char **argv, char *
 			buf_to_free = switch_mprintf("sip:pickup+%s", to_user);
 		}
 		remote_uri = buf_to_free;
-		strcpy(remote_display_buf, "pickup");
+		snprintf(remote_display_buf, sizeof(remote_display_buf), "%s", "pickup");
 		remote_user = to_user;
 		remote_host = local_host;
 	}
@@ -2054,13 +2058,13 @@ static int sofia_dialog_probe_callback(void *pArg, int argc, char **argv, char *
 			buf_to_free = switch_mprintf("sip:conf+%s@%s", to_user, host);
 		}
 		remote_uri = buf_to_free;
-		strcpy(remote_display_buf, "conference");
+		snprintf(remote_display_buf, sizeof(remote_display_buf), "%s", "conference");
 		remote_user = to_user;
 		remote_host = local_host;
 	}
 	else if (bInternal) {
 		local_user = to_user;
-		get_display_name_from_contact(contact, remote_display_buf);
+		get_display_name_from_contact(contact, remote_display_buf, sizeof(remote_display_buf));
 		buf_to_free = sofia_glue_strip_uri(contact);
 		remote_uri = buf_to_free;
 		remote_user = contact_user;
@@ -2069,7 +2073,7 @@ static int sofia_dialog_probe_callback(void *pArg, int argc, char **argv, char *
 		local_user = from_user;
 		buf_to_free = switch_mprintf("**%s@%s", from_user, local_host);
 		remote_uri = buf_to_free;
-		strcpy(remote_display_buf, to_user);
+		snprintf(remote_display_buf, sizeof(remote_display_buf), "%s", to_user);
 		remote_user = to_user;
 		remote_host = local_host;
 	}
@@ -2113,12 +2117,12 @@ static int sofia_dialog_probe_callback(void *pArg, int argc, char **argv, char *
 
 #define SOFIA_PRESENCE_COLLISION_DELTA 50
 #define SOFIA_PRESENCE_ROLLOVER_YEAR (86400 * 365 * SOFIA_PRESENCE_COLLISION_DELTA)
-static uint32_t check_presence_epoch(void)
+static switch_uint31_t check_presence_epoch(void)
 {
 	time_t now = switch_epoch_time_now(NULL);
-	uint32_t callsequence = (uint32_t)((now - mod_sofia_globals.presence_epoch) * SOFIA_PRESENCE_COLLISION_DELTA);
+	switch_uint31_t callsequence = { .value = (uint32_t)((now - mod_sofia_globals.presence_epoch) * SOFIA_PRESENCE_COLLISION_DELTA) };
 
-	if (!mod_sofia_globals.presence_year || callsequence >= SOFIA_PRESENCE_ROLLOVER_YEAR) {
+	if (!mod_sofia_globals.presence_year || callsequence.value >= SOFIA_PRESENCE_ROLLOVER_YEAR) {
 		struct tm tm;
 		switch_mutex_lock(mod_sofia_globals.mutex);
 		tm = *(localtime(&now));
@@ -2126,7 +2130,7 @@ static uint32_t check_presence_epoch(void)
 		if (tm.tm_year != mod_sofia_globals.presence_year) {
 			mod_sofia_globals.presence_epoch = (uint32_t)now - (tm.tm_yday * 86400) - (tm.tm_hour * 60 * 60) - (tm.tm_min * 60) - tm.tm_sec;
 			mod_sofia_globals.presence_year = tm.tm_year;
-			callsequence = (uint32_t)(((uint32_t)now - mod_sofia_globals.presence_epoch) * SOFIA_PRESENCE_COLLISION_DELTA);
+			callsequence.value = (uint32_t)(((uint32_t)now - mod_sofia_globals.presence_epoch) * SOFIA_PRESENCE_COLLISION_DELTA);
 		}
 
 		switch_mutex_unlock(mod_sofia_globals.mutex);
@@ -2137,17 +2141,17 @@ static uint32_t check_presence_epoch(void)
 
 uint32_t sofia_presence_get_cseq(sofia_profile_t *profile)
 {
-	uint32_t callsequence;
+	switch_uint31_t callsequence;
 	int diff = 0;
 
 	switch_mutex_lock(profile->ireg_mutex);
 
 	callsequence = check_presence_epoch();
 
-	if (profile->last_cseq) {
-		diff = callsequence - profile->last_cseq;
+	if (profile->last_cseq.value) {
+		diff = (int)callsequence.value - (int)profile->last_cseq.value;
 		if (diff <= 0 && diff > -100000) {
-			callsequence = ++profile->last_cseq;
+			callsequence.value = ++profile->last_cseq.value;
 		}
 	}
 
@@ -2155,8 +2159,7 @@ uint32_t sofia_presence_get_cseq(sofia_profile_t *profile)
 
 	switch_mutex_unlock(profile->ireg_mutex);
 
-	return callsequence;
-
+	return (uint32_t)callsequence.value;
 }
 
 
@@ -2394,7 +2397,7 @@ static int sofia_dialog_probe_notify_callback(void *pArg, int argc, char **argv,
 	switch_stream_handle_t stream = { 0 };
 	char *to;
 	const char *pl = NULL;
-	const char *ct = "application/dialog-info+xml";
+	const char *ct;
 
 	if (mod_sofia_globals.debug_presence > 0) {
 		int i;
@@ -2503,7 +2506,7 @@ static char *gen_pidf(char *user_agent, char *id, char *url, char *open, char *r
 {
 	char *ret = NULL;
 
-	if (switch_stristr("polycom", user_agent)) {
+	if (switch_stristr("poly", user_agent)) {
 		*ct = "application/xpidf+xml";
 
 		/* If unknown/none prpid is provided, just show the user as online. */
@@ -3661,7 +3664,7 @@ void sofia_presence_handle_sip_i_subscribe(int status,
 	char *orig_proto = "";
 	char *alt_proto = NULL;
 	char *d_user = NULL;
-	char *contact_str = "";
+	char *contact_str;
 	const char *call_id = NULL;
 	char *to_str = NULL;
 	char *full_from = NULL;
@@ -3755,7 +3758,6 @@ void sofia_presence_handle_sip_i_subscribe(int status,
 
 	if ((sub_max_deviation_var = profile->sip_subscription_max_deviation)) {
 		int sub_deviation;
-		srand( (unsigned) ( (unsigned)(intptr_t)switch_thread_self() + switch_micro_time_now() ) );
 		/* random negative number between 0 and negative sub_max_deviation_var: */
 		sub_deviation = ( rand() % sub_max_deviation_var ) - sub_max_deviation_var;
 		if ( (exp_delta + sub_deviation) > 45 ) {
@@ -4869,10 +4871,31 @@ void sofia_presence_handle_sip_i_message(int status,
 
 			full_from = sip_header_as_string(nua_handle_get_home(nh), (void *) sip->sip_from);
 
-			if ((p = strchr(to_user, '+')) && p != to_user) {
+			/* Only split a user that fits in proto: the copy below truncates, so a '+' past the
+			   buffer would leave nothing to split on, and a selector or address cut in half must
+			   not be parsed either. An over-long user is treated as a plain address. */
+			if ((p = strchr(to_user, '+')) && p != to_user && strlen(to_user) < sizeof(proto)) {
 				switch_copy_string(proto, to_user, sizeof(proto));
 				p = strchr(proto, '+');
 				*p++ = '\0';
+
+				if (!strcasecmp(proto, "api") && !sofia_test_pflag(profile, PFLAG_ENABLE_CHAT_API_PROTO)) {
+					/* p is the rest of the To user, still percent-encoded and bounded by the proto buffer. */
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+									  "Profile [%s] rejected a MESSAGE from %s@%s (%s:%d) addressed to the 'api' chat proto [%s]. "
+									  "Set enable-chat-api-proto=true on the profile to permit it.\n",
+									  profile->name, switch_str_nil(from_user), switch_str_nil(from_host), network_ip, network_port, p);
+
+					nua_respond(nh, SIP_403_FORBIDDEN, NUTAG_WITH_THIS_MSG(de->data->e_msg), TAG_END());
+
+					if (full_from) {
+						su_free(nua_handle_get_home(nh), full_from);
+					}
+
+					/* Return rather than goto end: the end label answers 200/202, which would be a
+					   second response on this transaction. */
+					return;
+				}
 
 				if ((to_addr = strdup(p))) {
 					if ((p = strchr(to_addr, '+'))) {

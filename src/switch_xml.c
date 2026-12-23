@@ -103,6 +103,10 @@ void globfree(glob_t *);
 #define SWITCH_XML_WS   "\t\r\n "	/* whitespace */
 #define SWITCH_XML_ERRL 128		/* maximum error string length */
 
+/* Limits for entity expansion to prevent excessive resource consumption */
+#define SWITCH_XML_MAX_ENTITY_EXPANSION_DEPTH 20              /* Maximum recursion depth for entity expansion */
+#define SWITCH_XML_MAX_ENTITY_EXPANSION_COUNT 10000           /* Maximum number of entity expansions */
+
 static void preprocess_exec_set(char *keyval)
 {
 	char *key = keyval;
@@ -550,15 +554,22 @@ SWITCH_DECLARE(const char **) switch_xml_pi(switch_xml_t xml, const char *target
 	switch_xml_root_t root = (switch_xml_root_t) xml;
 	int i = 0;
 
-	if (!root)
+	if (!root) {
 		return (const char **) SWITCH_XML_NIL;
-	while (root->xml.parent)
+	}
+
+	while (root && root->xml.parent) {
 		root = (switch_xml_root_t) root->xml.parent;	/* root tag */
+	}
+
 	if (!root || !root->pi) {
 		return (const char **) SWITCH_XML_NIL;
 	}
-	while (root->pi[i] && strcmp(target, root->pi[i][0]))
+
+	while (root->pi[i] && strcmp(target, root->pi[i][0])) {
 		i++;					/* find target */
+	}
+
 	return (const char **) ((root->pi[i]) ? root->pi[i] + 1 : SWITCH_XML_NIL);
 }
 
@@ -647,7 +658,9 @@ static char *switch_xml_decode(char *s, char **ent, char t)
 			for (b = 0; ent[b] && strncmp(s + 1, ent[b], strlen(ent[b])); b += 2);	/* find entity in entity list */
 
 			if (ent[b++]) {		/* found a match */
-				if ((c = (unsigned long) strlen(ent[b])) - 1 > (e = strchr(s, ';')) - s) {
+				c = (unsigned long) strlen(ent[b]);
+				e = strchr(s, ';');
+				if (c && c - 1 > (unsigned long)(e - s)) {
 					l = (d = (unsigned long) (s - r)) + c + (unsigned long) strlen(e);	/* new length */
 					if (l) {
 						if (r == m) {
@@ -753,23 +766,54 @@ static switch_xml_t switch_xml_close_tag(switch_xml_root_t root, char *name, cha
 	return NULL;
 }
 
+/* Depth-limited version with resource limits for entity validation */
+static int switch_xml_ent_ok_with_depth(char *name, char *s, char **ent, int depth, unsigned long *check_count)
+{
+	int i;
+
+	/* Prevent excessive recursion during entity validation */
+	if (depth > SWITCH_XML_MAX_ENTITY_EXPANSION_DEPTH) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+			"Entity validation depth limit exceeded (%d > %d) for entity: %s\n",
+			depth, SWITCH_XML_MAX_ENTITY_EXPANSION_DEPTH, name);
+
+		return 0;  /* Treat as invalid - too deep */
+	}
+
+	for (;; s++) {
+		while (*s && *s != '&') {
+			s++;				/* find next entity reference */
+		}
+
+		if (!*s)
+			return 1;
+
+		/* Increment check counter for each entity reference found */
+		if (++(*check_count) > SWITCH_XML_MAX_ENTITY_EXPANSION_COUNT) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+				"Entity validation count limit exceeded (%lu > %d) for entity: %s\n",
+				*check_count, SWITCH_XML_MAX_ENTITY_EXPANSION_COUNT, name);
+
+			return 0;  /* Treat as invalid - too many entity references */
+		}
+
+		if (!strncmp(s + 1, name, strlen(name)))
+			return 0;			/* circular ref. */
+
+		for (i = 0; ent[i] && strncmp(ent[i], s + 1, strlen(ent[i])); i += 2);
+
+		if (ent[i] && !switch_xml_ent_ok_with_depth(name, ent[i + 1], ent, depth + 1, check_count))
+			return 0;
+	}
+}
+
 /* checks for circular entity references, returns non-zero if no circular
    references are found, zero otherwise */
 static int switch_xml_ent_ok(char *name, char *s, char **ent)
 {
-	int i;
+	unsigned long check_count = 0;
 
-	for (;; s++) {
-		while (*s && *s != '&')
-			s++;				/* find next entity reference */
-		if (!*s)
-			return 1;
-		if (!strncmp(s + 1, name, strlen(name)))
-			return 0;			/* circular ref. */
-		for (i = 0; ent[i] && strncmp(ent[i], s + 1, strlen(ent[i])); i += 2);
-		if (ent[i] && !switch_xml_ent_ok(name, ent[i + 1], ent))
-			return 0;
-	}
+	return switch_xml_ent_ok_with_depth(name, s, ent, 0, &check_count);
 }
 
 /* called when the parser finds a processing instruction */
@@ -831,6 +875,7 @@ static short switch_xml_internal_dtd(switch_xml_root_t root, char *s, switch_siz
 	char q, *c, *t, *n = NULL, *v, **ent, **pe;
 	int i, j;
 	char **sstmp;
+	switch_bool_t disable_dtd = switch_true(switch_core_get_variable("xml_disable_dtd"));
 
 	pe = (char **) memcpy(switch_must_malloc(sizeof(SWITCH_XML_NIL)), SWITCH_XML_NIL, sizeof(SWITCH_XML_NIL));
 
@@ -840,7 +885,7 @@ static short switch_xml_internal_dtd(switch_xml_root_t root, char *s, switch_siz
 
 		if (!*s)
 			break;
-		else if (!strncmp(s, "<!ENTITY", 8)) {	/* parse entity definitions */
+		else if (!strncmp(s, "<!ENTITY", 8) && !disable_dtd) {	/* parse entity definitions if dtd is not explicitly disabled */
 			int use_pe;
 
 			c = s += strspn(s + 8, SWITCH_XML_WS) + 8;	/* skip white space separator */
@@ -874,7 +919,7 @@ static short switch_xml_internal_dtd(switch_xml_root_t root, char *s, switch_siz
 				break;
 			} else
 				ent[i] = n;		/* set entity name */
-		} else if (!strncmp(s, "<!ATTLIST", 9)) {	/* parse default attributes */
+		} else if (!strncmp(s, "<!ATTLIST", 9) && !disable_dtd) {	/* parse default attributes if dtd is not explicitly disabled */
 			t = s + strspn(s + 9, SWITCH_XML_WS) + 9;	/* skip whitespace separator */
 			if (!*t) {
 				switch_xml_err(root, t, "unclosed <!ATTLIST");
@@ -1146,7 +1191,7 @@ SWITCH_DECLARE(switch_xml_t) switch_xml_parse_str(char *s, switch_size_t len)
 				return switch_xml_err(root, d, "unclosed <!--");
 		} else if (!strncmp(s, "![CDATA[", 8)) {	/* cdata */
 			if ((s = strstr(s, "]]>"))) {
-				if (root && root->cur) {
+				if (root->cur) {
 					root->cur->flags |= SWITCH_XML_CDATA;
 				}
 				switch_xml_char_content(root, d + 8, (s += 2) - d - 10, 'c');
@@ -1213,10 +1258,18 @@ SWITCH_DECLARE(switch_xml_t) switch_xml_parse_fp(FILE * fp)
 		}
 	} while (s && l == SWITCH_XML_BUFSIZE);
 
-	if (!s)
+	if (!s) {
 		return NULL;
-	root = (switch_xml_root_t) switch_xml_parse_str(s, len);
+	}
+
+	if (!(root = (switch_xml_root_t) switch_xml_parse_str(s, len))) {
+		free(s);
+
+		return NULL;
+	}
+
 	root->dynamic = 1;			/* so we know to free s in switch_xml_free() */
+
 	return &root->xml;
 }
 
@@ -1232,9 +1285,8 @@ SWITCH_DECLARE(switch_xml_t) switch_xml_parse_fd(int fd)
 
 	if (fd < 0)
 		return NULL;
-	fstat(fd, &st);
 
-	if (!st.st_size) {
+	if (fstat(fd, &st) == -1 || !st.st_size) {
 		return NULL;
 	}
 
@@ -1243,8 +1295,10 @@ SWITCH_DECLARE(switch_xml_t) switch_xml_parse_fd(int fd)
 	if (!(0<(l = read(fd, m, st.st_size)))
 		|| !(root = (switch_xml_root_t) switch_xml_parse_str((char *) m, l))) {
 		free(m);
+
 		return NULL;
 	}
+
 	root->dynamic = 1;		/* so we know to free s in switch_xml_free() */
 
 	return &root->xml;
@@ -1637,14 +1691,28 @@ SWITCH_DECLARE(switch_xml_t) switch_xml_parse_file_simple(const char *file)
 	switch_xml_root_t root;
 
 	if ((fd = open(file, O_RDONLY, 0)) > -1) {
-		fstat(fd, &st);
-		if (!st.st_size) goto error;
+		if (fstat(fd, &st) == -1 || !st.st_size) {
+			close(fd);
+			goto error;
+		}
+
 		m = switch_must_malloc(st.st_size);
 
-		if (!(0<(l = read(fd, m, st.st_size)))) goto error;
-		if (!(root = (switch_xml_root_t) switch_xml_parse_str((char *) m, l))) goto error;
+		if (!(0 < (l = read(fd, m, st.st_size)))) {
+			free(m);
+			close(fd);
+			goto error;
+		}
+
+		if (!(root = (switch_xml_root_t)switch_xml_parse_str((char*)m, l))) {
+			free(m);
+			close(fd);
+			goto error;
+		}
+
 		root->dynamic = 1;
 		close(fd);
+
 		return &root->xml;
 	}
 
@@ -1696,6 +1764,7 @@ SWITCH_DECLARE(switch_xml_t) switch_xml_parse_file(const char *file)
 		if ( rename(new_file_tmp,new_file) ) {
 			goto done;
 		}
+
 		if ((fd = open(new_file, O_RDONLY, 0)) > -1) {
 			if ((xml = switch_xml_parse_fd(fd))) {
 				if (strcmp(abs, SWITCH_GLOBAL_filenames.conf_name)) {
@@ -1703,8 +1772,8 @@ SWITCH_DECLARE(switch_xml_t) switch_xml_parse_file(const char *file)
 					new_file = NULL;
 				}
 			}
+
 			close(fd);
-			fd = -1;
 		}
 	}
 
@@ -1715,10 +1784,6 @@ SWITCH_DECLARE(switch_xml_t) switch_xml_parse_file(const char *file)
 	if (write_fd) {
 		fclose(write_fd);
 		write_fd = NULL;
-	}
-
-	if (fd > -1) {
-		close(fd);
 	}
 
 	switch_safe_free(new_file_tmp);
@@ -2242,7 +2307,7 @@ SWITCH_DECLARE(switch_status_t) switch_xml_locate_user(const char *key,
 		switch_event_destroy(&my_params);
 	}
 
-	if (status != SWITCH_STATUS_SUCCESS && root && *root) {
+	if (status != SWITCH_STATUS_SUCCESS && *root) {
 		switch_xml_free(*root);
 		*root = NULL;
 		*domain = NULL;
@@ -2502,7 +2567,10 @@ static char *switch_xml_ampencode(const char *s, switch_size_t len, char **dst, 
 	}
 
 	while (s != e) {
-		while (*dlen + 10 > *max) {
+		/* Reserve room for the widest single-iteration output: "&#x%X;" is up to
+		   10 chars for a 21-bit code point, and sprintf/snprintf also write a
+		   terminating NUL, so the worst case is 11 bytes. */
+		while (*dlen + 11 > *max) {
 			*dst = (char *) switch_must_realloc(*dst, *max += SWITCH_XML_BUFSIZE);
 		}
 
@@ -2542,7 +2610,7 @@ static char *switch_xml_ampencode(const char *s, switch_size_t len, char **dst, 
 				*dlen += sprintf(*dst + *dlen, "&#xD;");
 				break;
 			default:
-				if (use_utf8_encoding && expecting_x_utf_8_char == 0 && ((*s >> 8) & 0x01)) {
+				if (use_utf8_encoding && expecting_x_utf_8_char == 0 && (*s & 0x80)) {
 					int num = 1;
 					for (;num<4;num++) {
 						if (! ((*s >> (7-num)) & 0x01)) {
@@ -2578,7 +2646,7 @@ static char *switch_xml_ampencode(const char *s, switch_size_t len, char **dst, 
 					}
 					expecting_x_utf_8_char--;
 					if (expecting_x_utf_8_char == 0) {
-						*dlen += sprintf(*dst + *dlen, "&#x%X;", unicode_char);
+						*dlen += snprintf(*dst + *dlen, *max - *dlen, "&#x%X;", unicode_char);
 					}
 				} else {
 					(*dst)[(*dlen)++] = *s;

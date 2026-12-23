@@ -33,7 +33,8 @@
 
 #include <switch.h>
 #include <switch_channel.h>
-#include <pcre.h>
+#define PCRE2_CODE_UNIT_WIDTH 8
+#include <pcre2.h>
 
 struct switch_cause_table {
 	const char *name;
@@ -135,6 +136,7 @@ static struct switch_cause_table CAUSE_CHART[] = {
 	{"UNSUPPORTED_CERTIFICATE", SWITCH_CAUSE_UNSUPPORTED_CERTIFICATE},
 	{"INVALID_IDENTITY", SWITCH_CAUSE_INVALID_IDENTITY},
 	{"STALE_DATE", SWITCH_CAUSE_STALE_DATE},
+	{"REJECT_ALL", SWITCH_CAUSE_REJECT_ALL},
 	{NULL, 0}
 };
 
@@ -1019,6 +1021,24 @@ SWITCH_DECLARE(const char *) switch_channel_get_variable_dup(switch_channel_t *c
 	switch_mutex_unlock(channel->profile_mutex);
 
 	return r;
+}
+
+SWITCH_DECLARE(const char *) switch_channel_get_variable_strdup(switch_channel_t *channel, const char *varname)
+{
+	const char *value = switch_channel_get_variable_dup(channel, varname, SWITCH_FALSE, -1);
+
+	return value ? (const char *)strdup(value) : NULL;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_channel_get_variable_buf(switch_channel_t *channel, const char *varname, char *buf, switch_size_t buflen)
+{
+	const char *value = switch_channel_get_variable_dup(channel, varname, SWITCH_FALSE, -1);
+
+	if (value && buf && buflen && switch_copy_string(buf, value, buflen)) {
+		return SWITCH_STATUS_SUCCESS;
+	}
+
+	return SWITCH_STATUS_FALSE;
 }
 
 SWITCH_DECLARE(const char *) switch_channel_get_variable_partner(switch_channel_t *channel, const char *varname)
@@ -3053,12 +3073,12 @@ SWITCH_DECLARE(const switch_state_handler_table_t *) switch_channel_get_state_ha
 
 	switch_assert(channel != NULL);
 
-	if (index >= SWITCH_MAX_STATE_HANDLERS || index > channel->state_handler_index) {
-		return NULL;
+	switch_mutex_lock(channel->state_mutex);
+
+	if (index < SWITCH_MAX_STATE_HANDLERS && index <= channel->state_handler_index) {
+		h = channel->state_handlers[index];
 	}
 
-	switch_mutex_lock(channel->state_mutex);
-	h = channel->state_handlers[index];
 	switch_mutex_unlock(channel->state_mutex);
 
 	return h;
@@ -3066,12 +3086,13 @@ SWITCH_DECLARE(const switch_state_handler_table_t *) switch_channel_get_state_ha
 
 SWITCH_DECLARE(void) switch_channel_clear_state_handler(switch_channel_t *channel, const switch_state_handler_table_t *state_handler)
 {
-	int index, i = channel->state_handler_index;
+	int index, i;
 	const switch_state_handler_table_t *new_handlers[SWITCH_MAX_STATE_HANDLERS] = { 0 };
 
 	switch_assert(channel != NULL);
 
 	switch_mutex_lock(channel->state_mutex);
+	i = channel->state_handler_index;
 	channel->state_handler_index = 0;
 
 	if (state_handler) {
@@ -3964,13 +3985,15 @@ SWITCH_DECLARE(switch_status_t) switch_channel_perform_answer(switch_channel_t *
 	memset(c, 0, olen - cpos);\
 	}}                           \
 
-SWITCH_DECLARE(char *) switch_channel_expand_variables_check(switch_channel_t *channel, const char *in, switch_event_t *var_list, switch_event_t *api_list, uint32_t recur)
+static char *channel_expand_variables(switch_channel_t *channel, const char *in, switch_event_t *var_list, switch_event_t *api_list, uint32_t recur,
+									  switch_expand_variables_cb_t cb, void *user_data)
 {
 	char *p, *c = NULL;
 	char *data, *indup, *endof_indup;
 	size_t sp = 0, len = 0, olen = 0, vtype = 0, br = 0, cpos, block = 128;
 	char *cloned_sub_val = NULL, *sub_val = NULL, *expanded_sub_val = NULL;
 	char *func_val = NULL, *sb = NULL;
+	switch_stream_handle_t cb_stream = { 0 };
 	int nv = 0;
 
 	if (recur > 100) {
@@ -3992,6 +4015,10 @@ SWITCH_DECLARE(char *) switch_channel_expand_variables_check(switch_channel_t *c
 	olen = strlen(in) + 1;
 	indup = strdup(in);
 	endof_indup = end_of_p(indup) + 1;
+
+	if (cb) {
+		SWITCH_STANDARD_STREAM(cb_stream);
+	}
 
 	if ((data = malloc(olen))) {
 		memset(data, 0, olen);
@@ -4051,7 +4078,7 @@ SWITCH_DECLARE(char *) switch_channel_expand_variables_check(switch_channel_t *c
 			}
 
 			if (vtype) {
-				char *s = p, *e, *vname, *vval = NULL;
+				char *s = p, *e, *vname, *vval = NULL, *expanded_name = NULL;
 				size_t nlen;
 
 				s++;
@@ -4118,16 +4145,15 @@ SWITCH_DECLARE(char *) switch_channel_expand_variables_check(switch_channel_t *c
 				}
 
 				if (vtype == 1 || vtype == 3) {
-					char *expanded = NULL;
 					int offset = 0;
 					int ooffset = 0;
 					char *ptr;
 					int idx = -1;
 
-					if ((expanded = switch_channel_expand_variables_check(channel, (char *) vname, var_list, api_list, recur+1)) == vname) {
-						expanded = NULL;
+					if ((expanded_name = switch_channel_expand_variables_check(channel, (char *) vname, var_list, api_list, recur+1)) == vname) {
+						expanded_name = NULL;
 					} else {
-						vname = expanded;
+						vname = expanded_name;
 					}
 
 					if ((ptr = strchr(vname, ':'))) {
@@ -4177,8 +4203,6 @@ SWITCH_DECLARE(char *) switch_channel_expand_variables_check(switch_channel_t *c
 							}
 						}
 					}
-
-					switch_safe_free(expanded);
 				} else {
 					switch_stream_handle_t stream = { 0 };
 					char *expanded = NULL;
@@ -4186,12 +4210,10 @@ SWITCH_DECLARE(char *) switch_channel_expand_variables_check(switch_channel_t *c
 					SWITCH_STANDARD_STREAM(stream);
 
 					if (stream.data) {
-						char *expanded_vname = NULL;
-
-						if ((expanded_vname = switch_channel_expand_variables_check(channel, (char *) vname, var_list, api_list, recur+1)) == vname) {
-							expanded_vname = NULL;
+						if ((expanded_name = switch_channel_expand_variables_check(channel, (char *) vname, var_list, api_list, recur+1)) == vname) {
+							expanded_name = NULL;
 						} else {
-							vname = expanded_vname;
+							vname = expanded_name;
 						}
 
 						if ((expanded = switch_channel_expand_variables_check(channel, vval, var_list, api_list, recur+1)) == vval) {
@@ -4214,15 +4236,38 @@ SWITCH_DECLARE(char *) switch_channel_expand_variables_check(switch_channel_t *c
 						}
 
 						switch_safe_free(expanded);
-						switch_safe_free(expanded_vname);
 
 					} else {
 						switch_log_printf(SWITCH_CHANNEL_CHANNEL_LOG(channel), SWITCH_LOG_CRIT, "Memory Error!\n");
+						switch_safe_free(expanded_name);
+						switch_safe_free(cb_stream.data);
 						free(data);
 						free(indup);
+
 						return (char *) in;
 					}
 				}
+
+				if (cb) {
+					cb_stream.data_len = 0;
+					cb_stream.end = cb_stream.data;
+					*(char *) cb_stream.data = '\0';
+
+					if (cb(vname, sub_val ? sub_val : "", &cb_stream, user_data) != SWITCH_STATUS_SUCCESS) {
+						switch_safe_free(func_val);
+						switch_safe_free(cloned_sub_val);
+						switch_safe_free(expanded_sub_val);
+						switch_safe_free(expanded_name);
+						switch_safe_free(cb_stream.data);
+						switch_safe_free(data);
+						switch_safe_free(indup);
+
+						return NULL;
+					}
+
+					sub_val = (char *) cb_stream.data;
+				}
+
 				if ((nlen = sub_val ? strlen(sub_val) : 0)) {
 					if (len + nlen >= olen) {
 						resize(nlen);
@@ -4236,6 +4281,7 @@ SWITCH_DECLARE(char *) switch_channel_expand_variables_check(switch_channel_t *c
 				switch_safe_free(func_val);
 				switch_safe_free(cloned_sub_val);
 				switch_safe_free(expanded_sub_val);
+				switch_safe_free(expanded_name);
 				sub_val = NULL;
 				vname = NULL;
 				br = 0;
@@ -4263,9 +4309,21 @@ SWITCH_DECLARE(char *) switch_channel_expand_variables_check(switch_channel_t *c
 			}
 		}
 	}
+	switch_safe_free(cb_stream.data);
 	free(indup);
 
 	return data;
+}
+
+SWITCH_DECLARE(char *) switch_channel_expand_variables_check(switch_channel_t *channel, const char *in, switch_event_t *var_list, switch_event_t *api_list, uint32_t recur)
+{
+	return channel_expand_variables(channel, in, var_list, api_list, recur, NULL, NULL);
+}
+
+SWITCH_DECLARE(char *) switch_channel_expand_variables_callback(switch_channel_t *channel, const char *in, switch_event_t *var_list, switch_event_t *api_list,
+																 switch_expand_variables_cb_t cb, void *user_data)
+{
+	return channel_expand_variables(channel, in, var_list, api_list, 0, cb, user_data);
 }
 
 SWITCH_DECLARE(char *) switch_channel_build_param_string(switch_channel_t *channel, switch_caller_profile_t *caller_profile, const char *prefix)
@@ -4529,21 +4587,22 @@ SWITCH_DECLARE(switch_status_t) switch_channel_set_timestamps(switch_channel_t *
 		char *digit_string = dtstr;
 		char *X = NULL;
 		switch_regex_t *re = NULL;
+		switch_regex_match_t *match_data = NULL;
 		char *substituted = NULL;
 
 		if (!zstr(var)) {
 			int proceed = 0;
-			int ovector[30];
 
-			if ((proceed = switch_regex_perform(dtstr, var, &re, ovector, sizeof(ovector) / sizeof(ovector[0])))) {
+			if ((proceed = switch_regex_perform(dtstr, var, &re, &match_data))) {
 				int len = (strlen(dtstr) + strlen(var) + 10) * proceed;
 				int i = 0;
 				const char *replace = NULL;
+				PCRE2_SIZE replace_size;
 
 				X = malloc(len);
 
 				for (i = 0; i < proceed; i++) {
-					if (pcre_get_substring(dtstr, ovector, proceed, i, &replace) >= 0) {
+					if (pcre2_substring_get_bynumber(match_data, i, (PCRE2_UCHAR **)&replace, &replace_size) >= 0) {
 						if (replace) {
 							switch_size_t plen = strlen(replace);
 							memset(X, 'X', plen);
@@ -4552,7 +4611,7 @@ SWITCH_DECLARE(switch_status_t) switch_channel_set_timestamps(switch_channel_t *
 							switch_safe_free(substituted);
 							substituted = switch_string_replace(substituted ? substituted : dtstr, replace, X);
 							
-							pcre_free_substring(replace);
+							pcre2_substring_free((PCRE2_UCHAR *)replace);
 						}
 					}
 				}
@@ -4564,6 +4623,7 @@ SWITCH_DECLARE(switch_status_t) switch_channel_set_timestamps(switch_channel_t *
 		}
 
 		switch_channel_set_variable(channel, "digits_dialed", digit_string);
+		switch_regex_match_safe_free(match_data);
 		switch_regex_safe_free(re);
 		switch_safe_free(substituted);
 		switch_safe_free(X);
@@ -4828,12 +4888,12 @@ SWITCH_DECLARE(const char *) switch_channel_get_partner_uuid_copy(switch_channel
 	const char *uuid = NULL;
 
 	switch_mutex_lock(channel->profile_mutex);
-	if (!(uuid = switch_channel_get_variable_dup(channel, SWITCH_SIGNAL_BOND_VARIABLE, SWITCH_TRUE, -1))) {
-		uuid = switch_channel_get_variable_dup(channel, SWITCH_ORIGINATE_SIGNAL_BOND_VARIABLE, SWITCH_TRUE, -1);
+	if (!(uuid = switch_channel_get_variable_dup(channel, SWITCH_SIGNAL_BOND_VARIABLE, SWITCH_FALSE, -1))) {
+		uuid = switch_channel_get_variable_dup(channel, SWITCH_ORIGINATE_SIGNAL_BOND_VARIABLE, SWITCH_FALSE, -1);
 	}
 
 	if (uuid) {
-		strncpy(buf, uuid, blen);
+		switch_copy_string(buf, uuid, blen);
 		uuid = (const char *) buf;
 	}
 	switch_mutex_unlock(channel->profile_mutex);
