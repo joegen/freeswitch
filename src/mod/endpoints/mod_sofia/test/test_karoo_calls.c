@@ -4,17 +4,22 @@
  *  - the login answers to 407 for the INVITE and for the BYE, with user and password in channel variables
  *  - OPTIONS gets 503 when the session limit is reached
  *  - a call that Karoo holds and resumes offers audio in both directions again
+ *  - a call to two destinations, both at once or one after the other, with the bridge commands of Karoo's dialplan
  */
 
 #include <switch.h>
 #include <test/switch_test.h>
 #include <arpa/inet.h>
+#include <poll.h>
 
 #define PROFILE_PORT 53063
 #define PEER_PORT 53064
+#define SECOND_PORT 53065
+#define CALLER_PORT 53066
 #define PROFILE_ADDR "127.0.0.1:53063"
 #define PEER_ADDR "127.0.0.1:53064"
 #define SUITE "AES_CM_128_HMAC_SHA1_80"
+#define PEER_SDP "v=0\r\no=peer 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 53070 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
 #define AUTH_USER "trunkuser"
 #define AUTH_PASSWORD "made-up-password"
 #define AUTH_REALM "pbx.example.com"
@@ -146,7 +151,6 @@ static void read_login(const char *msg, const char *method, login_t *login)
 static void *SWITCH_THREAD_FUNC peer_run(switch_thread_t *thread, void *obj)
 {
 	peer_t *peer = (peer_t *) obj;
-	static const char *sdp = "v=0\r\no=peer 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 53070 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
 	char msg[8192], last_cseq[128] = "", cseq[128], login[1024], extra[512];
 	struct sockaddr_in from = { 0 };
 
@@ -172,7 +176,7 @@ static void *SWITCH_THREAD_FUNC peer_run(switch_thread_t *thread, void *obj)
 
 		read_login(msg, method, &peer->login[i]);
 		peer->logins++;
-		send_response(peer->sock, msg, &from, "200 OK", i ? "" : "Contact: <sip:peer@" PEER_ADDR ">\r\nContent-Type: application/sdp\r\n", i ? "" : sdp);
+		send_response(peer->sock, msg, &from, "200 OK", i ? "" : "Contact: <sip:peer@" PEER_ADDR ">\r\nContent-Type: application/sdp\r\n", i ? "" : PEER_SDP);
 	}
 
 	return NULL;
@@ -212,10 +216,187 @@ static void *SWITCH_THREAD_FUNC hold_peer_run(switch_thread_t *thread, void *obj
 	return NULL;
 }
 
+typedef struct {
+	/* Set by the test: what this destination does with its INVITE. Without both it only rings. */
+	int answer_after_msec;
+	const char *refuse_reason;
+	const char *bye_reason;
+	/* Filled by the run. A time of 0 means that it did not happen. */
+	int port;
+	int sock;
+	char invite[8192];
+	struct sockaddr_in from;
+	switch_time_t invited;
+	switch_time_t answered;
+	switch_time_t cancelled;
+	switch_time_t hung_up;
+	switch_bool_t got_ack;
+} destination_t;
+
+typedef struct {
+	int sock;
+	switch_time_t answered;
+	switch_time_t ended;
+	char bye[8192];
+} caller_t;
+
+static void send_to_profile(int sock, const char *msg)
+{
+	struct sockaddr_in to = { 0 };
+
+	to.sin_family = AF_INET;
+	to.sin_port = htons(PROFILE_PORT);
+	to.sin_addr.s_addr = inet_addr("127.0.0.1");
+	sendto(sock, msg, strlen(msg), 0, (struct sockaddr *) &to, sizeof(to));
+}
+
+static void destination_receive(destination_t *dest)
+{
+	char msg[8192], extra[256];
+	struct sockaddr_in from = { 0 };
+
+	if (!receive_message(dest->sock, msg, sizeof(msg), &from)) return;
+
+	if (!strncmp(msg, "INVITE ", 7) && !dest->invited) {
+		dest->invited = switch_time_now();
+		dest->from = from;
+		switch_copy_string(dest->invite, msg, sizeof(dest->invite));
+
+		if (dest->refuse_reason) {
+			switch_snprintf(extra, sizeof(extra), "Reason: %s\r\n", dest->refuse_reason);
+			send_response(dest->sock, msg, &from, "486 Busy Here", extra, "");
+		} else {
+			switch_snprintf(extra, sizeof(extra), "Contact: <sip:peer@127.0.0.1:%d>\r\n", dest->port);
+			send_response(dest->sock, msg, &from, "180 Ringing", extra, "");
+		}
+	} else if (!strncmp(msg, "CANCEL ", 7) && !dest->cancelled) {
+		dest->cancelled = switch_time_now();
+		send_response(dest->sock, msg, &from, "200 OK", "", "");
+		send_response(dest->sock, dest->invite, &dest->from, "487 Request Terminated", "", "");
+	} else if (!strncmp(msg, "ACK ", 4) && dest->answered) {
+		dest->got_ack = SWITCH_TRUE;
+	}
+}
+
+static void destination_answer(destination_t *dest)
+{
+	char contact[128];
+
+	dest->answered = switch_time_now();
+	switch_snprintf(contact, sizeof(contact), "Contact: <sip:peer@127.0.0.1:%d>\r\nContent-Type: application/sdp\r\n", dest->port);
+	send_response(dest->sock, dest->invite, &dest->from, "200 OK", contact, PEER_SDP);
+}
+
+/* Sends a BYE, with a Reason only when the test sets one. */
+static void destination_hang_up(destination_t *dest)
+{
+	char from[512], to[512], call_id[256], reason[256] = "", msg[4096];
+
+	dest->hung_up = switch_time_now();
+	copy_header(dest->invite, "From:", from, sizeof(from));
+	copy_header(dest->invite, "To:", to, sizeof(to));
+	copy_header(dest->invite, "Call-ID:", call_id, sizeof(call_id));
+	if (strlen(from) < 6 || strlen(to) < 6) return;
+	if (dest->bye_reason) switch_snprintf(reason, sizeof(reason), "Reason: %s\r\n", dest->bye_reason);
+
+	switch_snprintf(msg, sizeof(msg),
+					"BYE sip:" PROFILE_ADDR " SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bK-bye-%" SWITCH_TIME_T_FMT "\r\nFrom:%.*s;tag=peer\r\nTo:%s%s"
+					"CSeq: 1 BYE\r\nMax-Forwards: 70\r\n%sContent-Length: 0\r\n\r\n",
+					dest->port, switch_time_now(), (int) strlen(to) - 5, to + 3, from + 5, call_id, reason);
+	send_to_profile(dest->sock, msg);
+}
+
+static void caller_receive(caller_t *caller, const char *number)
+{
+	char msg[8192], from[512], to[512], call_id[256], ack[4096];
+	struct sockaddr_in peer = { 0 };
+
+	if (!receive_message(caller->sock, msg, sizeof(msg), &peer)) return;
+
+	if (!strncmp(msg, "BYE ", 4)) {
+		if (!caller->ended) {
+			caller->ended = switch_time_now();
+			switch_copy_string(caller->bye, msg, sizeof(caller->bye));
+		}
+		send_response(caller->sock, msg, &peer, "200 OK", "", "");
+	} else if (!strncmp(msg, "SIP/2.0 200 ", 12)) {
+		if (!caller->answered) caller->answered = switch_time_now();
+		copy_header(msg, "From:", from, sizeof(from));
+		copy_header(msg, "To:", to, sizeof(to));
+		copy_header(msg, "Call-ID:", call_id, sizeof(call_id));
+		switch_snprintf(ack, sizeof(ack),
+						"ACK sip:%s@" PROFILE_ADDR " SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bK-ack-%" SWITCH_TIME_T_FMT "\r\n%s%s%s"
+						"CSeq: 1 ACK\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n", number, CALLER_PORT, switch_time_now(), from, to, call_id);
+		send_to_profile(caller->sock, ack);
+	}
+}
+
+/*
+ * Calls the number, whose dialplan calls the two destinations. A destination that answers hangs up 2 seconds later.
+ * Ends when the caller gets a BYE, or after 15 seconds.
+ */
+static switch_bool_t call_two_destinations(const char *number, destination_t dest[2], caller_t *caller)
+{
+	static const char *sdp = "v=0\r\no=caller 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 53072 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
+	static int count = 0;
+	switch_time_t end = switch_time_now() + 15000000;
+	switch_bool_t ready;
+	char msg[2048];
+	int i;
+
+	dest[0].port = PEER_PORT;
+	dest[1].port = SECOND_PORT;
+	dest[0].sock = udp_socket(dest[0].port, 1);
+	dest[1].sock = udp_socket(dest[1].port, 1);
+	caller->sock = udp_socket(CALLER_PORT, 1);
+	ready = dest[0].sock >= 0 && dest[1].sock >= 0 && caller->sock >= 0;
+
+	count++;
+	if (ready) {
+		switch_snprintf(msg, sizeof(msg),
+						"INVITE sip:%s@" PROFILE_ADDR " SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bK-invite-%d\r\n"
+						"From: <sip:caller@127.0.0.1>;tag=caller-%d\r\nTo: <sip:%s@127.0.0.1>\r\nCall-ID: two-destinations-%d@127.0.0.1\r\nCSeq: 1 INVITE\r\n"
+						"Contact: <sip:caller@127.0.0.1:%d>\r\nMax-Forwards: 70\r\nContent-Type: application/sdp\r\nContent-Length: %d\r\n\r\n%s",
+						number, CALLER_PORT, count, count, number, count, CALLER_PORT, (int) strlen(sdp), sdp);
+		send_to_profile(caller->sock, msg);
+	}
+
+	while (ready && !caller->ended && switch_time_now() < end) {
+		struct pollfd fds[3] = { { dest[0].sock, POLLIN }, { dest[1].sock, POLLIN }, { caller->sock, POLLIN } };
+
+		if (poll(fds, 3, 50) > 0) {
+			if (fds[0].revents) destination_receive(&dest[0]);
+			if (fds[1].revents) destination_receive(&dest[1]);
+			if (fds[2].revents) caller_receive(caller, number);
+		}
+
+		for (i = 0; i < 2; i++) {
+			switch_time_t now = switch_time_now();
+
+			if (dest[i].answer_after_msec && dest[i].invited && !dest[i].answered && !dest[i].cancelled &&
+				now > dest[i].invited + (switch_time_t) dest[i].answer_after_msec * 1000) {
+				destination_answer(&dest[i]);
+			}
+			if (dest[i].answered && !dest[i].hung_up && now > dest[i].answered + 2000000) {
+				destination_hang_up(&dest[i]);
+			}
+		}
+	}
+
+	/* Time for the last answers */
+	switch_yield(500000);
+	for (i = 0; i < 2; i++) {
+		if (dest[i].sock >= 0) close(dest[i].sock);
+	}
+	if (caller->sock >= 0) close(caller->sock);
+
+	return ready;
+}
+
 static void send_options(char *answer, size_t size)
 {
 	static int count = 0;
-	struct sockaddr_in to = { 0 }, from = { 0 };
+	struct sockaddr_in from = { 0 };
 	char msg[1024];
 	int sock = udp_socket(PEER_PORT, 5);
 
@@ -223,14 +404,11 @@ static void send_options(char *answer, size_t size)
 	if (sock < 0) return;
 
 	count++;
-	to.sin_family = AF_INET;
-	to.sin_port = htons(PROFILE_PORT);
-	to.sin_addr.s_addr = inet_addr("127.0.0.1");
 	switch_snprintf(msg, sizeof(msg),
 					"OPTIONS sip:test@127.0.0.1:%d SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bK-options-%d\r\n"
 					"From: <sip:peer@127.0.0.1>;tag=o%d\r\nTo: <sip:test@127.0.0.1>\r\nCall-ID: options-%d@127.0.0.1\r\n"
 					"CSeq: 1 OPTIONS\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n", PROFILE_PORT, PEER_PORT, count, count, count);
-	sendto(sock, msg, strlen(msg), 0, (struct sockaddr *) &to, sizeof(to));
+	send_to_profile(sock, msg);
 	receive_message(sock, answer, size, &from);
 	close(sock);
 }
@@ -452,6 +630,90 @@ FST_MODULE_BEGIN(mod_sofia, karoo_calls)
 		fst_check_string_does_not_have(peer.offer[2], "a=sendonly");
 		fst_check_string_does_not_have(peer.offer[2], "a=recvonly");
 		fst_check_string_does_not_have(peer.offer[2], "a=inactive");
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(both_at_once_first_answers)
+	{
+		destination_t dest[2] = { { 500, NULL, "Q.850;cause=16;text=\"callee-hang-up\"" }, { 0 } };
+		caller_t caller = { 0 };
+
+		fst_requires(call_two_destinations("both", dest, &caller));
+		fst_xcheck(dest[0].invited && dest[1].invited, "Both destinations must be called");
+		fst_xcheck(dest[1].cancelled > dest[0].answered && dest[1].cancelled < dest[0].hung_up, "The second destination must get a CANCEL while the first is in the call");
+		fst_xcheck(!dest[0].cancelled, "The answered destination must not get a CANCEL");
+		fst_xcheck(caller.answered != 0, "The caller must be answered");
+		fst_xcheck(dest[0].got_ack, "The 200 must get an ACK");
+		fst_xcheck(dest[0].hung_up && caller.ended > dest[0].hung_up, "The call must last until the answered destination hangs up");
+		fst_requires(!zstr_buf(caller.bye));
+		fst_check_string_has(caller.bye, "callee-hang-up");
+		/* Karoo chooses the route from this header. The value of the leg must win over the value of the caller's channel. */
+		fst_check_string_has(dest[0].invite, "X-TMC-dest: softphone");
+		fst_check_string_does_not_have(dest[0].invite, "ir_alt_uri");
+		fst_check_string_has(dest[1].invite, "X-TMC-dest: ir_alt_uri");
+		fst_check_string_does_not_have(dest[1].invite, "softphone");
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(both_at_once_second_answers)
+	{
+		destination_t dest[2] = { { 0 }, { 500 } };
+		caller_t caller = { 0 };
+
+		fst_requires(call_two_destinations("both", dest, &caller));
+		fst_xcheck(dest[0].invited && dest[1].invited, "Both destinations must be called");
+		fst_xcheck(dest[0].cancelled > dest[1].answered && dest[0].cancelled < dest[1].hung_up, "The first destination must get a CANCEL while the second is in the call");
+		fst_xcheck(!dest[1].cancelled, "The answered destination must not get a CANCEL");
+		fst_xcheck(caller.answered != 0, "The caller must be answered");
+		fst_xcheck(dest[1].got_ack, "The 200 must get an ACK");
+		fst_xcheck(dest[1].hung_up && caller.ended > dest[1].hung_up, "The call must last until the answered destination hangs up");
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(second_is_called_after_the_time_limit)
+	{
+		destination_t dest[2] = { { 0 }, { 3000 } };
+		caller_t caller = { 0 };
+
+		fst_requires(call_two_destinations("sequence", dest, &caller));
+		fst_requires(dest[0].invited);
+		/* call_timeout is 2 seconds. FreeSWITCH counts whole seconds, so it ends after 1 to 2 seconds. */
+		fst_xcheck(dest[0].cancelled >= dest[0].invited + 900000 && dest[0].cancelled <= dest[0].invited + 4000000, "The first destination must get a CANCEL at the time limit");
+		fst_xcheck(dest[1].invited >= dest[0].cancelled - 100000, "The second destination must be called after the time limit, not before");
+		fst_xcheck(caller.answered != 0, "The caller must be answered");
+		fst_xcheck(dest[1].got_ack, "The 200 must get an ACK");
+		fst_xcheck(dest[1].hung_up && caller.ended > dest[1].hung_up, "The call must last until the answered destination hangs up");
+		fst_check_string_has(dest[0].invite, "X-TMC-dest: softphone");
+		fst_check_string_has(dest[1].invite, "X-TMC-dest: ir_alt_uri");
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(reason_of_the_refused_leg_is_not_in_the_bye)
+	{
+		destination_t dest[2] = { { 0, "Q.850;cause=17;text=\"first-leg\"" }, { 500 } };
+		caller_t caller = { 0 };
+
+		fst_requires(call_two_destinations("sequence", dest, &caller));
+		fst_xcheck(dest[1].invited > dest[0].invited && dest[1].invited < dest[0].invited + 900000, "The second destination must be called because of the 486, before the time limit");
+		fst_xcheck(caller.answered != 0, "The caller must be answered");
+		fst_xcheck(dest[1].got_ack, "The 200 must get an ACK");
+		fst_xcheck(dest[1].hung_up && caller.ended > dest[1].hung_up, "The call must last until the answered destination hangs up");
+		fst_requires(!zstr_buf(caller.bye));
+		fst_check_string_does_not_have(caller.bye, "first-leg");
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(first_answers_and_second_is_not_called)
+	{
+		destination_t dest[2] = { { 500 }, { 0 } };
+		caller_t caller = { 0 };
+
+		fst_requires(call_two_destinations("sequence", dest, &caller));
+		fst_xcheck(dest[0].answered && !dest[0].cancelled, "The first destination must be in the call");
+		fst_xcheck(caller.answered != 0, "The caller must be answered");
+		fst_xcheck(dest[0].got_ack, "The 200 must get an ACK");
+		fst_xcheck(dest[0].hung_up && caller.ended > dest[0].hung_up, "The call must last until the answered destination hangs up");
+		fst_xcheck(!dest[1].invited, "The second destination must not be called");
 	}
 	FST_TEST_END()
 }

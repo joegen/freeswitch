@@ -53,6 +53,40 @@
           <action application="playback" data="tone_stream://%(30000,0,1000)"/>
         </condition>
       </extension>
+      <!-- The commands that Karoo writes for a call to two destinations, with a time limit of 2 seconds.
+           Karoo's route command sets sip_h_X-TMC-dest on the caller's channel. Here it is a set line. -->
+      <extension name="both">
+        <condition field="destination_number" expression="^both$">
+          <action application="export" data="ignore_display_updates=true"/>
+          <action application="set" data="hold_music=indicate_hold"/>
+          <action application="set" data="export_vars=sip_auth_username,sip_auth_password"/>
+          <action application="set" data="continue_on_fail=true"/>
+          <action application="set" data="hangup_after_bridge=true"/>
+          <action application="set" data="sip_h_X-TMC-Forking=1"/>
+          <action application="set" data="sip_h_X-TMC-Fork-Count=2"/>
+          <action application="set" data="ignore_early_media=ring_ready"/>
+          <action application="set" data="sip_h_X-TMC-dest=ir_alt_uri"/>
+          <action application="bridge" data="[sip_h_X-TMC-dest=softphone]sofia/internal/first@127.0.0.1:53064,[sip_h_X-TMC-dest=ir_alt_uri]sofia/internal/second@127.0.0.1:53065"/>
+        </condition>
+      </extension>
+      <extension name="sequence">
+        <condition field="destination_number" expression="^sequence$">
+          <action application="export" data="ignore_display_updates=true"/>
+          <action application="set" data="hold_music=indicate_hold"/>
+          <action application="set" data="export_vars=sip_auth_username,sip_auth_password"/>
+          <action application="set" data="continue_on_fail=true"/>
+          <action application="set" data="hangup_after_bridge=true"/>
+          <action application="set" data="sip_h_X-TMC-Forking=1"/>
+          <action application="set" data="sip_h_X-TMC-Fork-Count=2"/>
+          <action application="set" data="ignore_early_media=true"/>
+          <action application="set" data="call_timeout=2"/>
+          <action application="set" data="sip_h_X-TMC-dest=softphone"/>
+          <action application="bridge" data="sofia/internal/first@127.0.0.1:53064"/>
+          <action application="set" data="call_timeout="/>
+          <action application="set" data="sip_h_X-TMC-dest=ir_alt_uri"/>
+          <action application="bridge" data="sofia/internal/second@127.0.0.1:53065"/>
+        </condition>
+      </extension>
     </context>
   </section>
 </document>
